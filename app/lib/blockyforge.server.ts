@@ -1,4 +1,6 @@
+import { countryName } from "./country";
 import { nullableNumber, nullableText, text } from "./format";
+import { parseSignupDevice, type SignupDevice } from "./signup";
 
 export class ForgeError extends Error {
 	constructor(
@@ -34,6 +36,7 @@ export type UserProfile = {
 	updatedAt: string;
 	emailVerifiedAt: string | null;
 	googleLinked: boolean;
+	country: string | null;
 };
 
 export type AssetRow = {
@@ -234,7 +237,7 @@ export async function findBilling(env: Env, email: string, id: string): Promise<
 
 export async function userProfile(env: Env, id: string): Promise<UserProfile | null> {
 	const result = await queryTable(env, "users", {
-		select: "id,name,email,avatar_url,google_id,stripe_customer_id,created_at,updated_at,email_verified_at",
+		select: "id,name,email,avatar_url,google_id,stripe_customer_id,created_at,updated_at,email_verified_at,signup_device",
 		id: `eq.${id}`,
 		limit: 1,
 	});
@@ -251,6 +254,7 @@ export async function userProfile(env: Env, id: string): Promise<UserProfile | n
 		updatedAt: text(row.updated_at),
 		emailVerifiedAt: nullableText(row.email_verified_at),
 		googleLinked: Boolean(nullableText(row.google_id)),
+		country: countryName(parseSignupDevice(nullableText(row.signup_device))?.country),
 	};
 }
 
@@ -308,6 +312,39 @@ export async function latestModels(env: Env, offset: number) {
 export async function visibleAssetCounts(env: Env, userIds: string[]) {
 	const pairs = await Promise.all(userIds.map(async (userId) => [userId, await countVisibleAssets(env, userId)] as const));
 	return new Map(pairs);
+}
+
+export type SignupRecord = { ip: string | null; device: SignupDevice | null };
+
+// 当前页用户的注册 IP 与设备。按注册时间倒序翻页，凑齐后停止。
+export async function userSignups(env: Env, userIds: string[]): Promise<Map<string, SignupRecord>> {
+	const wanted = new Set(userIds.filter((id) => id.length > 0));
+	const found = new Map<string, SignupRecord>();
+	if (wanted.size === 0) return found;
+	for (let offset = 0; offset <= 1_000_000 && found.size < wanted.size; offset += 100) {
+		const page = await queryTable(env, "users", {
+			select: "id,signup_ip,signup_device",
+			order: "created_at.desc,id.desc",
+			limit: 100,
+			offset,
+		});
+		for (const row of page.data) {
+			const id = text(row.id);
+			if (!wanted.has(id) || found.has(id)) continue;
+			found.set(id, {
+				ip: present(nullableText(row.signup_ip)),
+				device: parseSignupDevice(nullableText(row.signup_device)),
+			});
+		}
+		if (page.data.length < 100) break;
+	}
+	return found;
+}
+
+function present(value: string | null): string | null {
+	const trimmed = value?.trim() ?? "";
+	if (!trimmed) return null;
+	return trimmed.length > 80 ? trimmed.slice(0, 80) : trimmed;
 }
 
 export async function userAssets(env: Env, userId: string, offset: number) {

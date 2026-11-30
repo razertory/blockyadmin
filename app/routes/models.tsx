@@ -1,9 +1,11 @@
-import { Link } from "react-router";
+import { Link, redirect } from "react-router";
 import type { Route } from "./+types/models";
 import { OpenDashboard } from "../components/open-dashboard";
+import { Pager } from "../components/pager";
 import { Shell, Time } from "../components/shell";
 import { ForgeError, latestModels, type LatestModel } from "../lib/blockyforge.server";
-import { noStoreHeaders, pageOffset, UUID } from "../lib/http";
+import { noStoreHeaders, UUID } from "../lib/http";
+import { PAGE_SIZE, requestedPage } from "../lib/pager";
 import { requireAdmin } from "../lib/session.server";
 
 export function meta() {
@@ -17,19 +19,22 @@ export function headers() {
 export async function loader({ request, context }: Route.LoaderArgs) {
 	const env = context.cloudflare.env;
 	await requireAdmin(request, env.ADMIN_KEY);
-	const offset = pageOffset(new URL(request.url).searchParams.get("offset"));
+	const page = requestedPage(new URL(request.url).searchParams);
+	const offset = (page - 1) * PAGE_SIZE;
 	try {
 		const result = await latestModels(env, offset);
 		const origin = new URL(env.BLOCKYFORGE_URL).origin;
-		return { ...result, offset, origin, error: null };
+		const lastPage = result.total > 0 ? Math.ceil(result.total / PAGE_SIZE) : 1;
+		if (page > lastPage) throw redirect(modelHref(lastPage));
+		return { ...result, page, origin, error: null };
 	} catch (error) {
-		if (error instanceof ForgeError) return { models: [] as LatestModel[], total: 0, offset, origin: "", error: error.message };
+		if (error instanceof ForgeError) return { models: [] as LatestModel[], total: 0, page, origin: "", error: error.message };
 		throw error;
 	}
 }
 
 export default function Models({ loaderData }: Route.ComponentProps) {
-	const { models, total, offset, origin, error } = loaderData;
+	const { models, total, page, origin, error } = loaderData;
 	return (
 		<Shell>
 			<div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -69,14 +74,11 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 					</li>
 				))}
 			</ul>
-			<div className="mt-3 flex justify-end gap-2 text-sm">
-				{offset > 0 ? <Link to={modelHref(Math.max(0, offset - 20))} className="rounded-md border border-line bg-card px-3 py-1.5" prefetch="none">上一页</Link> : null}
-				{offset + 20 < total ? <Link to={modelHref(offset + 20)} className="rounded-md border border-line bg-card px-3 py-1.5" prefetch="none">下一页</Link> : null}
-			</div>
+			<Pager page={page} total={total} hasMore={false} href={modelHref} />
 		</Shell>
 	);
 }
 
-function modelHref(offset: number) {
-	return offset ? `/models?offset=${offset}` : "/models";
+function modelHref(page: number) {
+	return page > 1 ? `/models?page=${page}` : "/models";
 }

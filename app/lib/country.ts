@@ -1,10 +1,13 @@
 const regionNames = new Intl.DisplayNames(["zh-Hans"], { type: "region" });
 
 export function countryName(code: string | null | undefined) {
-	if (!code) return null;
+	const normalized = code?.trim().toUpperCase() ?? "";
+	if (!normalized) return null;
+	if (normalized === "XX") return "未知";
+	if (normalized === "T1") return "Tor";
 	try {
-		return regionNames.of(code) ?? code;
+		return regionNames.of(normalized) ?? normalized;
 	} catch {
-		return code;
+		return normalized;
 	}
 }

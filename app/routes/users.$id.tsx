@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, redirect } from "react-router";
 import type { Route } from "./+types/users.$id";
 import { CopyButton } from "../components/copy-button";
 import { OpenDashboard } from "../components/open-dashboard";
+import { Pager } from "../components/pager";
 import { PayTags } from "../components/pay-tags";
 import { Shell, Time } from "../components/shell";
 import {
@@ -17,10 +18,10 @@ import {
 	type TokenUsage,
 } from "../lib/blockyforge.server";
 import { nullableNumber, planSourceLabel, statusTone, text } from "../lib/format";
-import { noStoreHeaders, pageOffset, UUID } from "../lib/http";
+import { noStoreHeaders, UUID } from "../lib/http";
+import { PAGE_SIZE, requestedPage } from "../lib/pager";
 import { requireAdmin } from "../lib/session.server";
 import { estimateCostUsd, formatCompact, formatInt, formatUsd } from "../lib/tokens";
-import { userCountryNames } from "../lib/umami.server";
 
 export function meta({ data }: Route.MetaArgs) {
 	const name = data && "profile" in data && data.profile ? data.profile.name : "用户";
@@ -35,7 +36,8 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 	const env = context.cloudflare.env;
 	await requireAdmin(request, env.ADMIN_KEY);
 	if (!UUID.test(params.id)) throw new Response("用户不存在", { status: 404, headers: noStoreHeaders() });
-	const offset = pageOffset(new URL(request.url).searchParams.get("offset"));
+	const page = requestedPage(new URL(request.url).searchParams);
+	const offset = (page - 1) * PAGE_SIZE;
 	let profile;
 	try {
 		profile = await userProfile(env, params.id);
@@ -46,16 +48,18 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 		throw error;
 	}
 	if (!profile) throw new Response("用户不存在", { status: 404, headers: noStoreHeaders() });
-	const [billing, assets, subscriptions, planGrants, creditGrants, purchasedCredits, countries, tokenUsage] = await Promise.all([
+	const [billing, assets, subscriptions, planGrants, creditGrants, purchasedCredits, tokenUsage] = await Promise.all([
 		loadSection(findBilling(env, profile.email, profile.id)),
 		loadSection(userAssets(env, profile.id, offset)),
 		loadSection(userRows(env, "subscriptions", profile.id, "created_at.desc")),
 		loadSection(userRows(env, "plan_grants", profile.id, "created_at.desc")),
 		loadSection(userRows(env, "credit_grants", profile.id, "created_at.desc")),
 		loadSection(userPurchasedCredits(env, profile.id)),
-		userCountryNames([profile.id]),
 		loadSection(dailyTokenUsage(env, { days: 30, userId: profile.id })),
 	]);
+	if (assets.ok && assets.value.count > 0 && page > Math.ceil(assets.value.count / PAGE_SIZE)) {
+		throw redirect(assetHref(params.id, Math.ceil(assets.value.count / PAGE_SIZE)));
+	}
 	const error = [billing, assets, subscriptions, planGrants, creditGrants, purchasedCredits, tokenUsage]
 		.flatMap((section) => (section.ok ? [] : [section.error]))
 		.filter((message, index, all) => all.indexOf(message) === index)
@@ -64,12 +68,13 @@ export async function loader({ request, context, params }: Route.LoaderArgs) {
 		profile,
 		billing: billing.ok ? billing.value : null,
 		assets: assets.ok ? assets.value : { assets: [] as AssetRow[], count: 0, internalCount: 0, offset },
+		page,
 		subscriptions: subscriptions.ok ? subscriptions.value : [],
 		planGrants: planGrants.ok ? planGrants.value : [],
 		creditGrants: creditGrants.ok ? creditGrants.value : [],
 		purchasedCredits: purchasedCredits.ok ? purchasedCredits.value : false,
 		tokenUsage: tokenUsage.ok ? tokenUsage.value : null,
-		country: countries.get(profile.id) ?? null,
+		country: profile.country,
 		error: error || null,
 	};
 }
@@ -86,6 +91,7 @@ async function loadSection<T>(work: Promise<T>): Promise<{ ok: true; value: T } 
 function emptyUser(offset: number, error: string) {
 	return {
 		profile: null,
+		page: Math.floor(offset / PAGE_SIZE) + 1,
 		billing: null,
 		assets: { assets: [] as AssetRow[], count: 0, internalCount: 0, offset },
 		subscriptions: [] as Record<string, unknown>[],
@@ -223,10 +229,7 @@ function Assets({ assets, count, internalCount = 0, offset, paramsId }: { assets
 					))}
 				</ul>
 			)}
-			<div className="mt-3 flex justify-end gap-2 text-sm">
-				{offset > 0 ? <Link to={assetHref(paramsId, offset - 20)} className="rounded-md border border-line bg-card px-3 py-1.5" prefetch="none">上一页</Link> : null}
-				{offset + assets.length < count ? <Link to={assetHref(paramsId, offset + 20)} className="rounded-md border border-line bg-card px-3 py-1.5" prefetch="none">下一页</Link> : null}
-			</div>
+			<Pager page={Math.floor(offset / PAGE_SIZE) + 1} total={count} hasMore={false} href={(next) => assetHref(paramsId, next)} />
 		</section>
 	);
 }
@@ -380,6 +383,6 @@ function Fact({ label, value, copy = false }: { label: string; value: ReactNode;
 	);
 }
 
-function assetHref(id: string, offset: number) {
-	return offset > 0 ? `/users/${id}?offset=${offset}` : `/users/${id}`;
+function assetHref(id: string, page: number) {
+	return page > 1 ? `/users/${id}?page=${page}` : `/users/${id}`;
 }

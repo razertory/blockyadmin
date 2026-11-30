@@ -1,14 +1,18 @@
-import { Form, Link } from "react-router";
+import { Form, Link, redirect } from "react-router";
 import type { Route } from "./+types/home";
 import { CopyButton } from "../components/copy-button";
 import { OpenDashboard } from "../components/open-dashboard";
+import { Pager } from "../components/pager";
 import { PayTags } from "../components/pay-tags";
+import { SignupIp } from "../components/signup-ip";
 import { Shell, Time } from "../components/shell";
-import { billingSummary, creditPurchaserIds, ForgeError, listFilteredUsers, listUsers, visibleAssetCounts, type AdminUser, type BillingFilter, type BillingSummary } from "../lib/blockyforge.server";
+import { billingSummary, creditPurchaserIds, ForgeError, listFilteredUsers, listUsers, userSignups, visibleAssetCounts, type AdminUser, type BillingFilter, type BillingSummary } from "../lib/blockyforge.server";
+import { countryName } from "../lib/country";
+import type { SignupDevice } from "../lib/signup";
 import { planSourceLabel, statusTone } from "../lib/format";
-import { noStoreHeaders, pageOffset } from "../lib/http";
+import { noStoreHeaders } from "../lib/http";
+import { PAGE_SIZE, requestedPage } from "../lib/pager";
 import { requireAdmin } from "../lib/session.server";
-import { userCountryNames } from "../lib/umami.server";
 
 export function meta({}: Route.MetaArgs) {
 	return [{ title: "用户 · BlockyForge 管理" }, { name: "robots", content: "noindex, nofollow" }];
@@ -23,44 +27,59 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 	await requireAdmin(request, env.ADMIN_KEY);
 	const url = new URL(request.url);
 	const q = (url.searchParams.get("q") ?? "").trim().slice(0, 200);
-	const offset = pageOffset(url.searchParams.get("offset"));
+	const pageNumber = requestedPage(url.searchParams);
+	const offset = (pageNumber - 1) * PAGE_SIZE;
 	const billing = billingFilter(url.searchParams.get("billing"));
 	try {
 		const purchasers = await creditPurchaserIds(env);
 		const [page, summary] = await Promise.all([
 			billing
 				? filteredPage(env, q, billing, offset, purchasers)
-				: listUsers(env, q, offset).then((result) => ({ users: result.users, hasMore: result.hasMore, total: null })),
+				: listUsers(env, q, offset).then((result) => ({ users: result.users, hasMore: result.hasMore, total: null as number | null })),
 			billingSummary(env, purchasers),
 		]);
-		const [counts, countries] = await Promise.all([
-			visibleAssetCounts(env, page.users.map((user) => user.id)),
-			userCountryNames(page.users.map((user) => user.id)),
+		const listTotal = page.total ?? (q ? null : summary.total);
+		const lastPage = listTotal != null && listTotal > 0 ? Math.ceil(listTotal / PAGE_SIZE) : 1;
+		if (listTotal != null && pageNumber > lastPage) throw redirect(href(q, lastPage, billing));
+		const ids = page.users.map((user) => user.id);
+		const [counts, signups] = await Promise.all([
+			visibleAssetCounts(env, ids),
+			userSignups(env, ids),
 		]);
-		const users = page.users.map((user) => ({
-			...user,
-			assetCount: counts.get(user.id) ?? 0,
-			country: countries.get(user.id) ?? null,
-			purchasedCredits: purchasers.has(user.id),
-		}));
-		return { q, offset, billing, users, hasMore: page.hasMore, total: page.total, summary, error: null };
+		const users = page.users.map((user) => {
+			const signup = signups.get(user.id);
+			return {
+				...user,
+				assetCount: counts.get(user.id) ?? 0,
+				country: countryName(signup?.device?.country),
+				purchasedCredits: purchasers.has(user.id),
+				signupIp: signup?.ip ?? null,
+				signupDevice: signup?.device ?? null,
+			};
+		});
+		return { q, page: pageNumber, billing, users, hasMore: page.hasMore, total: listTotal, summary, error: null };
 	} catch (error) {
 		if (error instanceof ForgeError) {
-			return { q, offset, billing, users: [] as ListedUser[], hasMore: false, total: null, summary: null, error: error.message };
+			return { q, page: pageNumber, billing, users: [] as ListedUser[], hasMore: false, total: null, summary: null, error: error.message };
 		}
 		throw error;
 	}
 }
 
-type ListedUser = AdminUser & { country: string | null; purchasedCredits: boolean };
+type ListedUser = AdminUser & {
+	country: string | null;
+	purchasedCredits: boolean;
+	signupIp: string | null;
+	signupDevice: SignupDevice | null;
+};
 
 async function filteredPage(env: Env, search: string, billing: BillingFilter, offset: number, purchasers: ReadonlySet<string>) {
 	const matched = await listFilteredUsers(env, search, billing, purchasers);
-	return { users: matched.slice(offset, offset + 20), hasMore: offset + 20 < matched.length, total: matched.length };
+	return { users: matched.slice(offset, offset + PAGE_SIZE), hasMore: offset + PAGE_SIZE < matched.length, total: matched.length };
 }
 
 export default function Home({ loaderData }: Route.ComponentProps) {
-	const { q, offset, billing, users, hasMore, total, summary, error } = loaderData;
+	const { q, page, billing, users, hasMore, total, summary, error } = loaderData;
 	return (
 		<Shell>
 			{summary ? <Summary summary={summary} billing={billing} /> : null}
@@ -83,7 +102,7 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 				{filters.map((filter) => (
 					<Link
 						key={filter.value}
-						to={href(q, 0, filter.value)}
+						to={href(q, 1, filter.value)}
 						prefetch="none"
 						className={billing === filter.value ? "rounded-md bg-ink px-3 py-1.5 text-white" : "rounded-md border border-line bg-card px-3 py-1.5"}
 						aria-current={billing === filter.value ? "page" : undefined}
@@ -91,11 +110,11 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 						{filter.label}
 					</Link>
 				))}
-				{total !== null ? <span className="text-stone-500">{total} 人</span> : null}
+				{q || billing ? (total !== null ? <span className="text-stone-500">{total} 人</span> : null) : null}
 			</div>
 			{error ? <p className="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-bad">{error}</p> : null}
 			<div className="mt-4 hidden overflow-x-auto rounded-xl border border-line bg-card md:block">
-				<table className="w-full min-w-[1120px] text-left text-sm">
+				<table className="w-full min-w-[1440px] text-left text-sm">
 					<thead className="border-b border-line text-xs text-stone-500">
 						<tr>
 							<th className="px-3 py-2 font-medium">用户</th>
@@ -104,6 +123,7 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 							<th className="px-3 py-2 font-medium">额度</th>
 							<th className="px-3 py-2 font-medium">素材</th>
 							<th className="px-3 py-2 font-medium">国家</th>
+							<th className="px-3 py-2 font-medium">注册 IP</th>
 							<th className="px-3 py-2 font-medium">注册</th>
 							<th className="px-3 py-2 font-medium" />
 						</tr>
@@ -111,7 +131,7 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 					<tbody>
 						{users.length === 0 ? (
 							<tr>
-								<td colSpan={8} className="px-3 py-8 text-center text-stone-500">
+								<td colSpan={9} className="px-3 py-8 text-center text-stone-500">
 									{error ? "没有可显示的用户" : "没有匹配的用户"}
 								</td>
 							</tr>
@@ -157,6 +177,9 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 									</td>
 									<td className="px-3 py-3 tabular-nums">{user.assetCount}</td>
 									<td className="px-3 py-3 whitespace-nowrap">{user.country ?? "—"}</td>
+									<td className="px-3 py-3 whitespace-nowrap">
+										<SignupIp ip={user.signupIp} device={user.signupDevice} />
+									</td>
 									<td className="px-3 py-3 whitespace-nowrap">
 										<Time value={user.createdAt} />
 									</td>
@@ -214,6 +237,10 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 									<dt className="text-stone-500">注册</dt>
 									<dd><Time value={user.createdAt} /></dd>
 								</div>
+								<div className="col-span-2">
+									<dt className="text-stone-500">注册 IP</dt>
+									<dd className="break-all"><SignupIp ip={user.signupIp} device={user.signupDevice} /></dd>
+								</div>
 							</dl>
 							<div className="mt-3 text-xs">
 								{user.stripeCustomerId ? (
@@ -235,18 +262,7 @@ export default function Home({ loaderData }: Route.ComponentProps) {
 					))
 				)}
 			</ul>
-			<div className="mt-3 flex justify-end gap-2 text-sm">
-				{offset > 0 ? (
-					<Link to={href(q, Math.max(0, offset - 20), billing)} className="rounded-md border border-line bg-card px-3 py-1.5" prefetch="none">
-						上一页
-					</Link>
-				) : null}
-				{hasMore ? (
-					<Link to={href(q, offset + 20, billing)} className="rounded-md border border-line bg-card px-3 py-1.5" prefetch="none">
-						下一页
-					</Link>
-				) : null}
-			</div>
+			<Pager page={page} total={total} hasMore={hasMore} href={(next) => href(q, next, billing)} />
 		</Shell>
 	);
 }
@@ -279,7 +295,7 @@ function Summary({ summary, billing }: { summary: BillingSummary; billing: Billi
 				return (
 					<Link
 						key={item.label}
-						to={href("", 0, item.billing)}
+						to={href("", 1, item.billing)}
 						prefetch="none"
 						className={active ? "rounded-xl border border-ink bg-ink px-4 py-3 text-white" : "rounded-xl border border-line bg-card px-4 py-3"}
 					>
@@ -292,11 +308,11 @@ function Summary({ summary, billing }: { summary: BillingSummary; billing: Billi
 	);
 }
 
-function href(q: string, offset: number, billing: BillingFilter | null = null) {
+function href(q: string, page: number, billing: BillingFilter | null = null) {
 	const params = new URLSearchParams();
 	if (q) params.set("q", q);
 	if (billing) params.set("billing", billing);
-	if (offset > 0) params.set("offset", String(offset));
+	if (page > 1) params.set("page", String(page));
 	const query = params.toString();
 	return query ? `/?${query}` : "/";
 }
