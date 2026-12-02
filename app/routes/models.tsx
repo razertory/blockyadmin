@@ -46,15 +46,16 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 			<div className="mt-4 hidden overflow-x-auto rounded-xl border border-line bg-card md:block">
 				<table className="w-full min-w-[800px] text-left text-sm">
 					<thead className="border-b border-line text-xs text-stone-500"><tr>
-						<th className="px-3 py-2 font-medium">预览图</th><th className="px-3 py-2 font-medium">素材</th><th className="px-3 py-2 font-medium">用户 email</th><th className="px-3 py-2 font-medium">gamingId</th><th className="px-3 py-2 font-medium">模型创建时间</th><th className="px-3 py-2 font-medium">操作</th>
+						<th className="px-3 py-2 font-medium">预览图</th><th className="px-3 py-2 font-medium">素材</th><th className="px-3 py-2 font-medium">用户 email</th><th className="px-3 py-2 font-medium">gamingId</th><th className="px-3 py-2 font-medium">模型创建时间</th><th className="px-3 py-2 font-medium">最新导出</th><th className="px-3 py-2 font-medium">操作</th>
 					</tr></thead>
 					<tbody>
-						{models.length === 0 ? <tr><td colSpan={6} className="px-3 py-8 text-center text-stone-500">{error ? "没有可显示的模型" : "没有模型"}</td></tr> : models.map((model) => <tr key={model.assetId} className="border-t border-line align-top">
+						{models.length === 0 ? <tr><td colSpan={7} className="px-3 py-8 text-center text-stone-500">{error ? "没有可显示的模型" : "没有模型"}</td></tr> : models.map((model) => <tr key={model.assetId} className="border-t border-line align-top">
 							<td className="px-3 py-3">{model.hasThumbnail && UUID.test(model.assetId) ? <img src={`/thumbnails/${model.assetId}`} alt={`${model.assetName} 预览`} className="h-16 w-16 rounded-md bg-stone-200 object-cover" /> : <div className="h-16 w-16 rounded-md bg-stone-200" aria-label="暂无预览图" />}</td>
 							<td className="px-3 py-3"><div>{model.assetName}</div><div className="mt-1 font-mono text-xs text-stone-400">{model.assetId}</div></td>
 							<td className="px-3 py-3"><Link to={`/users/${model.userId}`} className="hover:underline" prefetch="none">{model.email}</Link></td>
 							<td className="px-3 py-3 font-mono text-xs">{model.gamingId}</td>
 							<td className="whitespace-nowrap px-3 py-3"><Time value={model.createdAt} /></td>
+							<td className="whitespace-nowrap px-3 py-3"><LatestExport model={model} /></td>
 							<td className="space-y-2 px-3 py-3"><OpenDashboard email={model.email} compact />{UUID.test(model.assetId) ? <a href={`${origin}/dashboard/assets/${model.assetId}`} className="block whitespace-nowrap text-right text-accent hover:underline">打开素材详情</a> : null}</td>
 						</tr>)}
 					</tbody>
@@ -69,6 +70,7 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 							<Link to={`/users/${model.userId}`} className="block break-all text-stone-600 hover:underline" prefetch="none">{model.email}</Link>
 							<div className="mt-1 break-all font-mono text-xs text-stone-500">{model.gamingId}</div>
 							<div className="mt-1 text-xs text-stone-500"><Time value={model.createdAt} /></div>
+							<div className="mt-1 text-xs text-stone-500">最新导出：<LatestExport model={model} /></div>
 							<div className="mt-2 space-y-2"><OpenDashboard email={model.email} compact />{UUID.test(model.assetId) ? <a href={`${origin}/dashboard/assets/${model.assetId}`} className="block text-right text-xs text-accent hover:underline">打开素材详情</a> : null}</div>
 						</div>
 					</li>
@@ -77,6 +79,11 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 			<Pager page={page} total={total} hasMore={false} href={modelHref} />
 		</Shell>
 	);
+}
+
+function LatestExport({ model }: { model: LatestModel }) {
+	if (!model.latestExport) return <span>暂无导出</span>;
+	return <span>{model.latestExport.format} · <Time value={model.latestExport.createdAt} /></span>;
 }
 
 function modelHref(page: number) {

@@ -61,6 +61,7 @@ const TABLES = new Set([
 	"plan_grants",
 	"credit_grants",
 	"models",
+	"kvs",
 	"model_previews",
 	"game_configs",
 	"tasks",
@@ -265,6 +266,7 @@ export type LatestModel = {
 	email: string;
 	gamingId: string;
 	createdAt: string;
+	latestExport: { format: string; createdAt: string } | null;
 	hasThumbnail: boolean;
 };
 
@@ -285,17 +287,26 @@ export async function latestModels(env: Env, offset: number) {
 	});
 	const visible = models.filter((model) => assets.has(model.assetId));
 	const page = visible.slice(offset, offset + 20);
-	const rows = await Promise.all(page.map(async (model): Promise<LatestModel | null> => {
+	const [exportRecords, users, configs, previews] = await Promise.all([
+		latestModelExports(env, page.map((model) => model.assetId)),
+		queryIn(env, "users", "id", page.map((model) => text(assets.get(model.assetId)!.user_id)), "id,email", "id.asc"),
+		queryIn(env, "game_configs", "asset_id", page.map((model) => model.assetId), "asset_id,gaming_id", "asset_id.asc,gaming_id.asc"),
+		queryIn(env, "model_previews", "model_id", page.map((model) => model.modelId), "model_id,images", "model_id.asc"),
+	]);
+	const usersById = new Map(users.map((row) => [text(row.id), row]));
+	const configsByAsset = new Map<string, string[]>();
+	for (const config of configs) {
+		const assetId = text(config.asset_id);
+		const gamingId = text(config.gaming_id);
+		if (gamingId && gamingId !== "java.entity.mythicmobs") configsByAsset.set(assetId, [...(configsByAsset.get(assetId) ?? []), gamingId]);
+	}
+	const previewsByModel = new Map(previews.map((row) => [text(row.model_id), previewMain(row.images)]));
+	const rows = page.map((model): LatestModel | null => {
 		const asset = assets.get(model.assetId)!;
 		const userId = text(asset.user_id);
-		const [users, configs, main] = await Promise.all([
-			queryTable(env, "users", { select: "id,email", id: `eq.${userId}`, limit: 1 }),
-			queryTable(env, "game_configs", { select: "gaming_id", asset_id: `eq.${model.assetId}`, limit: 100 }),
-			modelPreviewMain(env, model.modelId),
-		]);
-		const user = users.data[0];
+		const user = usersById.get(userId);
 		if (!user) return null;
-		const ids = configs.data.map((row) => text(row.gaming_id)).filter((id) => id && id !== "java.entity.mythicmobs");
+		const ids = configsByAsset.get(model.assetId) ?? [];
 		return {
 			assetId: model.assetId,
 			assetName: text(asset.name) || "未命名",
@@ -303,40 +314,100 @@ export async function latestModels(env: Env, offset: number) {
 			email: text(user.email),
 			gamingId: ids.length === 1 ? ids[0] : "modeling.generic",
 			createdAt: model.createdAt,
-			hasThumbnail: Boolean(main || nullableText(asset.thumbnail_storage_key)),
+			latestExport: exportRecords.get(model.assetId) ?? null,
+			hasThumbnail: Boolean(previewsByModel.get(model.modelId) || nullableText(asset.thumbnail_storage_key)),
 		};
-	}));
+	});
 	return { models: rows.filter((row): row is LatestModel => row !== null), total: visible.length };
 }
 
+const EXPORT_FORMATS = ["bbmodel", "glb", "java", "bedrock", "modelengine", "java-item", "java-block"];
+
+async function latestModelExports(env: Env, assetIds: string[]) {
+	const keys = new Map<string, { assetId: string; format: string }>();
+	for (const assetId of assetIds) {
+		for (const format of EXPORT_FORMATS) keys.set(`model-export:${assetId}:${format}`, { assetId, format });
+	}
+	const rows = await queryIn(env, "kvs", "key", [...keys.keys()], "key,value,created_at", "key.asc");
+	const latest = new Map<string, { format: string; createdAt: string }>();
+	for (const row of rows) {
+		const match = keys.get(text(row.key));
+		let createdAt = text(row.created_at);
+		if (typeof row.value === "string") {
+			try {
+				const value: unknown = JSON.parse(row.value);
+				if (isRecord(value) && typeof value.updated_at === "string" && value.updated_at) createdAt = value.updated_at;
+			} catch {
+				// Older records may not contain JSON.
+			}
+		}
+		if (!match || !createdAt) continue;
+		const previous = latest.get(match.assetId);
+		if (!previous || createdAt > previous.createdAt || (createdAt === previous.createdAt && match.format < previous.format)) {
+			latest.set(match.assetId, { format: match.format, createdAt });
+		}
+	}
+	return latest;
+}
+
+async function queryIn(env: Env, table: string, column: string, values: string[], select: string, order: string) {
+	const unique = [...new Set(values.filter(Boolean))];
+	const rows: Record<string, unknown>[] = [];
+	for (let i = 0; i < unique.length; i += 200) {
+		await eachPage(env, table, { select, [column]: `in.${JSON.stringify(unique.slice(i, i + 200))}`, order }, (row) => rows.push(row));
+	}
+	return rows;
+}
+
 export async function visibleAssetCounts(env: Env, userIds: string[]) {
-	const pairs = await Promise.all(userIds.map(async (userId) => [userId, await countVisibleAssets(env, userId)] as const));
-	return new Map(pairs);
+	const counts = new Map(userIds.map((userId) => [userId, 0]));
+	const ids = [...counts.keys()];
+	for (let i = 0; i < ids.length; i += 200) {
+		const batch = ids.slice(i, i + 200);
+		for (let offset = 0; ; offset += 100) {
+			const page = await queryTable(env, "assets", {
+				select: "user_id,meta",
+				user_id: `in.${JSON.stringify(batch)}`,
+				order: "id.asc",
+				limit: 100,
+				offset,
+			});
+			for (const row of page.data) {
+				const id = text(row.user_id);
+				if (counts.has(id) && isVisibleAsset(row.meta)) counts.set(id, counts.get(id)! + 1);
+			}
+			if (page.data.length < 100) break;
+		}
+	}
+	return counts;
 }
 
 export type SignupRecord = { ip: string | null; device: SignupDevice | null };
 
-// 当前页用户的注册 IP 与设备。按注册时间倒序翻页，凑齐后停止。
 export async function userSignups(env: Env, userIds: string[]): Promise<Map<string, SignupRecord>> {
 	const wanted = new Set(userIds.filter((id) => id.length > 0));
 	const found = new Map<string, SignupRecord>();
-	if (wanted.size === 0) return found;
-	for (let offset = 0; offset <= 1_000_000 && found.size < wanted.size; offset += 100) {
-		const page = await queryTable(env, "users", {
-			select: "id,signup_ip,signup_device",
-			order: "created_at.desc,id.desc",
-			limit: 100,
-			offset,
-		});
-		for (const row of page.data) {
-			const id = text(row.id);
-			if (!wanted.has(id) || found.has(id)) continue;
-			found.set(id, {
-				ip: present(nullableText(row.signup_ip)),
-				device: parseSignupDevice(nullableText(row.signup_device)),
+	const ids = [...wanted];
+	for (let i = 0; i < ids.length; i += 200) {
+		const batch = ids.slice(i, i + 200);
+		for (let offset = 0; ; offset += 100) {
+			const page = await queryTable(env, "users", {
+				select: "id,signup_ip,signup_device",
+				id: `in.${JSON.stringify(batch)}`,
+				order: "created_at.desc,id.desc",
+				limit: 100,
+				offset,
 			});
+			for (const row of page.data) {
+				const id = text(row.id);
+				if (!wanted.has(id) || found.has(id)) continue;
+				found.set(id, {
+					ip: present(nullableText(row.signup_ip)),
+					device: parseSignupDevice(nullableText(row.signup_device)),
+				});
+			}
+			if (page.data.length < 100) break;
 		}
-		if (page.data.length < 100) break;
 	}
 	return found;
 }
@@ -351,10 +422,11 @@ export async function userAssets(env: Env, userId: string, offset: number) {
 	const rows = await assetPages(env, userId, "id,name,status,prompt,cube_count,bone_count,error_message,created_at,updated_at,thumbnail_storage_key,meta", "updated_at.desc,id.desc");
 	const visible = rows.flatMap((row) => (isVisibleAsset(row.meta) ? toAssetRow(row) : []));
 	const page = visible.slice(offset, offset + 20);
-	const assets = await Promise.all(page.map(async (asset) => ({
+	const previews = await latestModelPreview(env, page.map((asset) => asset.id));
+	const assets = page.map((asset) => ({
 		...asset,
-		hasThumbnail: Boolean(await latestModelPreview(env, asset.id) || asset.hasThumbnail),
-	})));
+		hasThumbnail: previews.has(asset.id) || asset.hasThumbnail,
+	}));
 	return {
 		assets,
 		count: visible.length,
@@ -363,24 +435,51 @@ export async function userAssets(env: Env, userId: string, offset: number) {
 	};
 }
 
-async function latestModelPreview(env: Env, assetId: string) {
-	const found = await queryTable(env, "models", {
-		select: "id",
-		asset_id: `eq.${assetId}`,
-		order: "created_at.desc,id.desc",
-		limit: 1,
-	});
-	const modelId = text(found.data[0]?.id);
-	return modelId ? modelPreviewMain(env, modelId) : null;
-}
-
-async function modelPreviewMain(env: Env, modelId: string) {
-	const previews = await queryTable(env, "model_previews", {
-		select: "images",
-		model_id: `eq.${modelId}`,
-		limit: 1,
-	});
-	return previewMain(previews.data[0]?.images);
+async function latestModelPreview(env: Env, assetIds: string[]) {
+	const latest = new Map<string, string>();
+	for (let i = 0; i < assetIds.length; i += 100) {
+		const batch = assetIds.slice(i, i + 100);
+		const wanted = new Set(batch);
+		for (let offset = 0; offset <= 1_000_000; offset += 100) {
+			const result = await queryTable(env, "models", {
+				select: "id,asset_id",
+				asset_id: `in.${JSON.stringify(batch)}`,
+				order: "created_at.desc,id.desc",
+				limit: 100,
+				offset,
+			});
+			for (const row of result.data) {
+				const assetId = text(row.asset_id);
+				if (wanted.has(assetId) && !latest.has(assetId)) latest.set(assetId, text(row.id));
+			}
+			if (result.data.length < 100 || batch.every((id) => latest.has(id))) break;
+		}
+	}
+	const assetsByModel = new Map([...latest].filter(([, modelId]) => modelId).map(([assetId, modelId]) => [modelId, assetId]));
+	const modelIds = [...assetsByModel.keys()];
+	const previews = new Set<string>();
+	for (let i = 0; i < modelIds.length; i += 100) {
+		const batch = modelIds.slice(i, i + 100);
+		const seen = new Set<string>();
+		for (let offset = 0; offset <= 1_000_000; offset += 100) {
+			const result = await queryTable(env, "model_previews", {
+				select: "model_id,images",
+				model_id: `in.${JSON.stringify(batch)}`,
+				order: "model_id.asc",
+				limit: 100,
+				offset,
+			});
+			for (const row of result.data) {
+				const modelId = text(row.model_id);
+				const assetId = assetsByModel.get(modelId);
+				if (!assetId || seen.has(modelId)) continue;
+				seen.add(modelId);
+				if (previewMain(row.images)) previews.add(assetId);
+			}
+			if (result.data.length < 100 || seen.size === batch.length) break;
+		}
+	}
+	return previews;
 }
 
 function previewMain(value: unknown): string | null {
@@ -394,11 +493,6 @@ function previewMain(value: unknown): string | null {
 	if (!isRecord(value)) return null;
 	const main = value.main;
 	return typeof main === "string" && main.length > 0 ? main : null;
-}
-
-async function countVisibleAssets(env: Env, userId: string) {
-	const rows = await assetPages(env, userId, "id,meta", "id.asc");
-	return rows.filter((row) => isVisibleAsset(row.meta)).length;
 }
 
 async function assetPages(env: Env, userId: string, select: string, order: string) {
