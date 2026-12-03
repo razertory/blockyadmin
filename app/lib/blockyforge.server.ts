@@ -264,6 +264,10 @@ export type LatestModel = {
 	assetName: string;
 	userId: string;
 	email: string;
+	name: string;
+	country: string | null;
+	purchasedCredits: boolean;
+	subscribed: boolean;
 	gamingId: string;
 	createdAt: string;
 	latestExport: { format: string; createdAt: string } | null;
@@ -287,12 +291,17 @@ export async function latestModels(env: Env, offset: number) {
 	});
 	const visible = models.filter((model) => assets.has(model.assetId));
 	const page = visible.slice(offset, offset + 20);
-	const [exportRecords, users, configs, previews] = await Promise.all([
+	const userIds = page.map((model) => text(assets.get(model.assetId)!.user_id));
+	const [exportRecords, users, configs, previews, purchases, subscriptions] = await Promise.all([
 		latestModelExports(env, page.map((model) => model.assetId)),
-		queryIn(env, "users", "id", page.map((model) => text(assets.get(model.assetId)!.user_id)), "id,email", "id.asc"),
+		queryIn(env, "users", "id", userIds, "id,email,name,signup_device", "id.asc"),
 		queryIn(env, "game_configs", "asset_id", page.map((model) => model.assetId), "asset_id,gaming_id", "asset_id.asc,gaming_id.asc"),
 		queryIn(env, "model_previews", "model_id", page.map((model) => model.modelId), "model_id,images", "model_id.asc"),
+		queryIn(env, "credit_grants", "user_id", userIds, "user_id,source", "user_id.asc"),
+		queryIn(env, "subscriptions", "user_id", userIds, "user_id,status", "user_id.asc"),
 	]);
+	const purchasers = new Set(purchases.filter((row) => row.source === "purchase").map((row) => text(row.user_id)));
+	const subscribers = new Set(subscriptions.filter((row) => nullableText(row.status)).map((row) => text(row.user_id)));
 	const usersById = new Map(users.map((row) => [text(row.id), row]));
 	const configsByAsset = new Map<string, string[]>();
 	for (const config of configs) {
@@ -312,6 +321,10 @@ export async function latestModels(env: Env, offset: number) {
 			assetName: text(asset.name) || "未命名",
 			userId,
 			email: text(user.email),
+			name: text(user.name),
+			country: countryName(parseSignupDevice(nullableText(user.signup_device))?.country),
+			purchasedCredits: purchasers.has(userId),
+			subscribed: subscribers.has(userId),
 			gamingId: ids.length === 1 ? ids[0] : "modeling.generic",
 			createdAt: model.createdAt,
 			latestExport: exportRecords.get(model.assetId) ?? null,

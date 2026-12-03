@@ -1,6 +1,7 @@
 import { Link, redirect } from "react-router";
 import type { Route } from "./+types/models";
 import { OpenDashboard } from "../components/open-dashboard";
+import { PayTags } from "../components/pay-tags";
 import { Pager } from "../components/pager";
 import { Shell, Time } from "../components/shell";
 import { ForgeError, latestModels, type LatestModel } from "../lib/blockyforge.server";
@@ -46,13 +47,13 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 			<div className="mt-4 hidden overflow-x-auto rounded-xl border border-line bg-card md:block">
 				<table className="w-full min-w-[800px] text-left text-sm">
 					<thead className="border-b border-line text-xs text-stone-500"><tr>
-						<th className="px-3 py-2 font-medium">预览图</th><th className="px-3 py-2 font-medium">素材</th><th className="px-3 py-2 font-medium">用户 email</th><th className="px-3 py-2 font-medium">gamingId</th><th className="px-3 py-2 font-medium">模型创建时间</th><th className="px-3 py-2 font-medium">最新导出</th><th className="px-3 py-2 font-medium">操作</th>
+						<th className="px-3 py-2 font-medium">预览图</th><th className="px-3 py-2 font-medium">素材</th><th className="px-3 py-2 font-medium">用户信息</th><th className="px-3 py-2 font-medium">gamingId</th><th className="px-3 py-2 font-medium">模型创建时间</th><th className="px-3 py-2 font-medium">最新导出</th><th className="px-3 py-2 font-medium">操作</th>
 					</tr></thead>
 					<tbody>
 						{models.length === 0 ? <tr><td colSpan={7} className="px-3 py-8 text-center text-stone-500">{error ? "没有可显示的模型" : "没有模型"}</td></tr> : models.map((model) => <tr key={model.assetId} className="border-t border-line align-top">
 							<td className="px-3 py-3">{model.hasThumbnail && UUID.test(model.assetId) ? <img src={`/thumbnails/${model.assetId}`} alt={`${model.assetName} 预览`} className="h-16 w-16 rounded-md bg-stone-200 object-cover" /> : <div className="h-16 w-16 rounded-md bg-stone-200" aria-label="暂无预览图" />}</td>
 							<td className="px-3 py-3"><div>{model.assetName}</div><div className="mt-1 font-mono text-xs text-stone-400">{model.assetId}</div></td>
-							<td className="px-3 py-3"><Link to={`/users/${model.userId}`} className="hover:underline" prefetch="none">{model.email}</Link></td>
+							<td className="px-3 py-3"><ModelUser model={model} /></td>
 							<td className="px-3 py-3 font-mono text-xs">{model.gamingId}</td>
 							<td className="whitespace-nowrap px-3 py-3"><Time value={model.createdAt} /></td>
 							<td className="whitespace-nowrap px-3 py-3"><LatestExport model={model} /></td>
@@ -67,7 +68,7 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 						{model.hasThumbnail && UUID.test(model.assetId) ? <img src={`/thumbnails/${model.assetId}`} alt={`${model.assetName} 预览`} className="h-16 w-16 shrink-0 rounded-md bg-stone-200 object-cover" /> : <div className="h-16 w-16 shrink-0 rounded-md bg-stone-200" aria-label="暂无预览图" />}
 						<div className="min-w-0 flex-1">
 							<div className="truncate font-medium">{model.assetName}</div>
-							<Link to={`/users/${model.userId}`} className="block break-all text-stone-600 hover:underline" prefetch="none">{model.email}</Link>
+							<ModelUser model={model} />
 							<div className="mt-1 break-all font-mono text-xs text-stone-500">{model.gamingId}</div>
 							<div className="mt-1 text-xs text-stone-500"><Time value={model.createdAt} /></div>
 							<div className="mt-1 text-xs text-stone-500">最新导出：<LatestExport model={model} /></div>
@@ -78,6 +79,19 @@ export default function Models({ loaderData }: Route.ComponentProps) {
 			</ul>
 			<Pager page={page} total={total} hasMore={false} href={modelHref} />
 		</Shell>
+	);
+}
+
+function ModelUser({ model }: { model: LatestModel }) {
+	return (
+		<div className="min-w-0">
+			<div className="flex flex-wrap items-center gap-2">
+				<Link to={`/users/${model.userId}`} className="font-medium hover:underline" prefetch="none">{model.name || "未命名"}</Link>
+				<PayTags subscribed={model.subscribed} credits={model.purchasedCredits} />
+			</div>
+			<div className="break-all text-stone-600">{model.email}</div>
+			<div className="mt-1 text-xs text-stone-500">地区：{model.country ?? "—"}</div>
+		</div>
 	);
 }
 
