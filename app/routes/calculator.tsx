@@ -13,6 +13,7 @@ const PRESETS: Array<{ name: string; label: string; prices: { input: number; out
 	{ name: "ccapi", label: "ccapi · GPT不降智6专用（0.16x）", prices: { input: 0.32, output: 1.6, cacheRead: 0.02 } },
 	{ name: "ccapi-pro", label: "ccapi · GPT Pro（0.1x）", prices: { input: 0.2, output: 1, cacheRead: 0.01 } },
 	{ name: "apikeyfan", label: "apikeyfan · gpt-6.2-sol", prices: { input: 1, output: 5, cacheRead: 0.05 } },
+	{ name: "gpt-ultrafast", label: "GPT ultrafast（0.4x）", prices: { input: 0.8, output: 4, cacheRead: 0.04 } },
 ];
 
 const fmt = (n: number, digits = 2) =>

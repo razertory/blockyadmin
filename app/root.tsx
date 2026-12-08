@@ -8,6 +8,7 @@ import {
 } from "react-router";
 
 import type { Route } from "./+types/root";
+import { TopProgressBar } from "./components/top-progress-bar";
 import "./app.css";
 
 export const links: Route.LinksFunction = () => [
@@ -43,6 +44,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 				<Links />
 			</head>
 			<body>
+				<TopProgressBar />
 				{children}
 				<ScrollRestoration />
 				<Scripts />
