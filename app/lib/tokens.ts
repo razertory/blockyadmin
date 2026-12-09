@@ -2,6 +2,13 @@ const intFormat = new Intl.NumberFormat("zh-CN");
 const compactFormat = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
+export function formatPercent(value: number): string {
+	const pct = value * 100;
+	if (!Number.isFinite(pct)) return "—";
+	if (pct > 0 && pct < 0.1) return "<0.1%";
+	return `${pct >= 10 ? Math.round(pct) : Math.round(pct * 10) / 10}%`;
+}
+
 export function formatInt(value: number): string {
 	return intFormat.format(value);
 }

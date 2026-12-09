@@ -1,4 +1,5 @@
 import { countryName } from "./country";
+import { umamiDailyUniques } from "./umami.server";
 import { nullableNumber, nullableText, text } from "./format";
 import { parseSignupDevice, type SignupDevice } from "./signup";
 
@@ -132,6 +133,158 @@ function utcMidnightMs(localDate: string): number {
 function weekdayLabel(date: string): string {
 	const parsed = new Date(`${date}T00:00:00+08:00`);
 	return Number.isNaN(parsed.getTime()) ? "" : weekdayFormatter.format(parsed);
+}
+
+export type ConversionDay = {
+	date: string;
+	weekday: string;
+	uv: number;
+	register: number;
+	generate: number;
+	export: number;
+	pay: number;
+};
+
+// 最近 N 天（含今天）的转化漏斗：每日注册/生成/导出/支付的去重用户数，按北京时间分日。
+// 支持传入 caches.default（Workers Cache API）缓存结果，避免重复查询。
+const CONVERSION_CACHE_TTL_S = 300;
+
+export async function conversionFunnel(env: Env, days = 14, cache?: Cache): Promise<ConversionDay[]> {
+	const clamped = Math.min(Math.max(days, 1), 60);
+	if (cache) {
+		const hit = await cache.match(`https://cache.internal/conversion-funnel?days=${clamped}`);
+		if (hit) {
+			const value: unknown = await hit.json();
+			if (Array.isArray(value)) return value as ConversionDay[];
+		}
+	}
+
+	const startMs = utcMidnightMs(dayKeyFormatter.format(new Date())) - (clamped - 1) * DAY_MS - TZ_OFFSET_MS;
+	const startIso = new Date(startMs).toISOString();
+	const buckets = new Map<string, ConversionDay>();
+	for (let i = 0; i < clamped; i++) {
+		const date = dayKeyFormatter.format(new Date(startMs + i * DAY_MS));
+		buckets.set(date, { date, weekday: weekdayLabel(date), uv: 0, register: 0, generate: 0, export: 0, pay: 0 });
+	}
+
+	function bucketFor(iso: unknown): ConversionDay | undefined {
+		if (typeof iso !== "string") return undefined;
+		return buckets.get(dayKeyFormatter.format(new Date(iso)));
+	}
+	// 生成：当天创建过素材的去重用户；导出：先记 assetId，随后换成 userId；支付：购买型积分发放或订阅
+	const generators = new Map<string, Set<string>>();
+	const exportAssetIds = new Set<string>();
+	const exportsByDay = new Map<string, Set<string>>();
+	const payers = new Map<string, Set<string>>();
+
+	const [registerQuery, generateQuery, exportQuery, payQuery, uvByDay] = await Promise.all([
+		eachPage(env, "users", {
+			select: "created_at",
+			created_at: `gte.${startIso}`,
+			order: "created_at.asc",
+		}, (row) => {
+			const bucket = bucketFor(row.created_at);
+			if (bucket) bucket.register += 1;
+		}),
+		eachPage(env, "assets", {
+			select: "user_id,created_at",
+			created_at: `gte.${startIso}`,
+			order: "created_at.asc",
+		}, (row) => {
+			const bucket = bucketFor(row.created_at);
+			const userId = text(row.user_id);
+			if (!bucket || !userId) return;
+			let users = generators.get(bucket.date);
+			if (!users) generators.set(bucket.date, (users = new Set()));
+			users.add(userId);
+		}),
+		eachPage(env, "kvs", {
+			select: "key,created_at",
+			key: "like.model-export:*",
+			created_at: `gte.${startIso}`,
+			order: "created_at.asc",
+		}, (row) => {
+			const bucket = bucketFor(row.created_at);
+			const assetId = exportAssetIdFromKey(text(row.key));
+			if (!bucket || !assetId) return;
+			let users = exportsByDay.get(bucket.date);
+			if (!users) exportsByDay.set(bucket.date, (users = new Set()));
+			users.add(assetId); // 先记 assetId，随后换成 userId
+			exportAssetIds.add(assetId);
+		}),
+		Promise.all([
+			eachPage(env, "credit_grants", {
+				select: "user_id,created_at",
+				source: "eq.purchase",
+				created_at: `gte.${startIso}`,
+				order: "created_at.asc",
+			}, (row) => markPayer(row.user_id, row.created_at, payers, buckets)),
+			eachPage(env, "subscriptions", {
+				select: "user_id,created_at",
+				created_at: `gte.${startIso}`,
+				order: "created_at.asc",
+			}, (row) => markPayer(row.user_id, row.created_at, payers, buckets)),
+		]),
+		umamiDailyUniques(clamped).catch(() => new Map<string, number>()),
+	]);
+	for (const bucket of buckets.values()) {
+		bucket.uv = uvByDay.get(bucket.date) ?? 0;
+	}
+
+	// 导出记录只有 assetId，补一次批量查询映射到 userId（14 天内的导出量有限，开销小）
+	const assetOwners = new Map<string, string>();
+	const ids = [...exportAssetIds];
+	for (let i = 0; i < ids.length; i += 100) {
+		const page = await queryTable(env, "assets", {
+			select: "id,user_id",
+			id: `in.${JSON.stringify(ids.slice(i, i + 100))}`,
+			order: "id.asc",
+			limit: 100,
+		});
+		for (const row of page.data) {
+			const id = text(row.id);
+			const userId = text(row.user_id);
+			if (id && userId) assetOwners.set(id, userId);
+		}
+	}
+
+	for (const [date, assetIds] of exportsByDay) {
+		const users = new Set([...assetIds].map((assetId) => assetOwners.get(assetId)).filter((userId): userId is string => Boolean(userId)));
+		const bucket = buckets.get(date);
+		if (bucket) bucket.export = users.size;
+	}
+	for (const [date, users] of generators) {
+		const bucket = buckets.get(date);
+		if (bucket) bucket.generate = users.size;
+	}
+	for (const [date, users] of payers) {
+		const bucket = buckets.get(date);
+		if (bucket) bucket.pay = users.size;
+	}
+
+	const value = [...buckets.values()];
+	if (cache) {
+		await cache.put(
+			`https://cache.internal/conversion-funnel?days=${clamped}`,
+			new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${CONVERSION_CACHE_TTL_S}` } }),
+		);
+	}
+	return value;
+}
+
+function markPayer(userIdValue: unknown, createdAtValue: unknown, payers: Map<string, Set<string>>, buckets: Map<string, ConversionDay>) {
+	if (typeof createdAtValue !== "string") return;
+	const date = dayKeyFormatter.format(new Date(createdAtValue));
+	const userId = text(userIdValue);
+	if (!buckets.has(date) || !userId) return;
+	let users = payers.get(date);
+	if (!users) payers.set(date, (users = new Set()));
+	users.add(userId);
+}
+
+function exportAssetIdFromKey(key: string): string | null {
+	const match = /^model-export:([^:]+):/.exec(key);
+	return match?.[1] ?? null;
 }
 
 export type BillingFilter = "subscribed" | "checked_out" | "unsubscribed" | "checkout_unpaid" | "credits";
